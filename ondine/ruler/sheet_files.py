@@ -48,6 +48,15 @@ _DELIMITERS = (",", ";", "\t")
 _TRIGGERS = "=+-@\t\r"
 
 
+def unify_newlines(text: str) -> str:
+    """``text`` with every ``\\r\\n`` and lone ``\\r`` turned into ``\\n``.
+
+    A file written in text mode on Windows turns each ``\\n`` into ``\\r\\n``,
+    so a ``\\r\\n`` kept in the text would come back as two line ends.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 @dataclass(frozen=True)
 class Table:
     """A sheet as text: the header, then each row padded to the header's width."""
@@ -274,8 +283,7 @@ def _write_xlsx(
     if task:
         notes = book.create_sheet(TASK_SHEET)
         notes.column_dimensions["A"].width = 110
-        unified = task.replace("\r\n", "\n").replace("\r", "\n")
-        for r, line in enumerate(unified.split("\n"), start=1):
+        for r, line in enumerate(unify_newlines(task).split("\n"), start=1):
             _put(notes, r, 1, line).alignment = wrapped
     if choices:
         values = book.create_sheet(VALUES_SHEET)

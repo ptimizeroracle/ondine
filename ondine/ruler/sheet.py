@@ -38,7 +38,13 @@ from ondine.ruler.cells import NO_VALUE, UNSURE, Cell, read_cell
 from ondine.ruler.delivered import CertificationError, DeliveredValues, cell_value
 from ondine.ruler.ruler import declaration_of
 from ondine.ruler.sample import Sample
-from ondine.ruler.sheet_files import Table, read_table, require_xlsx, write_table
+from ondine.ruler.sheet_files import (
+    Table,
+    read_table,
+    require_xlsx,
+    unify_newlines,
+    write_table,
+)
 from ondine.ruler.source import (
     CANNOT_TELL,
     NOT_LABELLED,
@@ -236,9 +242,7 @@ def input_hash(text: str) -> str:
     The text is compared after Unicode NFC, with newlines unified and outer
     spaces stripped, so what Excel normalises does not look like an edit.
     """
-    unified = (
-        unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n")
-    )
+    unified = unify_newlines(unicodedata.normalize("NFC", text))
     return hashlib.sha256(unified.strip().encode()).hexdigest()[:16]
 
 
@@ -248,7 +252,7 @@ def task_fingerprint(body: str) -> str:
     Newlines are unified first: a spreadsheet or a text file may turn
     ``\\r\\n`` into ``\\n``, and the text is still the same.
     """
-    unified = body.replace("\r\n", "\n").replace("\r", "\n")
+    unified = unify_newlines(body)
     return hashlib.sha256(unified.encode()).hexdigest()[:16]
 
 
@@ -632,7 +636,9 @@ def export(
         task_file = None
         if fmt == "csv" and tables:
             task_file = public / TASK_FILE
-            task_file.write_text(body + "\n", encoding="utf-8")
+            # Unified first: Windows text mode would write a kept \r\n as \r\r\n,
+            # which reads back as two line ends and no longer hashes as the task.
+            task_file.write_text(unify_newlines(body) + "\n", encoding="utf-8")
         (private / MANIFEST_FILE).write_text(
             json.dumps(manifest.to_dict(), indent=1) + "\n", encoding="utf-8"
         )

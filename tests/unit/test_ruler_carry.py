@@ -36,7 +36,13 @@ from ondine.ruler.carry import (
 from ondine.ruler.delivered import DeliveredValues, _fingerprint
 from ondine.ruler.ruler import certify
 from ondine.ruler.sample import draw
-from ondine.ruler.sheet import export, load_review, read_labels
+from ondine.ruler.sheet import (
+    FOR_LABELLERS,
+    TASK_FILE,
+    export,
+    load_review,
+    read_labels,
+)
 
 LABELS = ["refund", "billing"]
 FIELDS = ["intent"]
@@ -944,6 +950,25 @@ def test_a_task_with_windows_newlines_reads_back_in_both_formats(tmp_path, fmt):
 
     assert text is not None
     assert "line two" in text
+
+
+def test_task_txt_holds_only_bare_newlines_so_windows_reads_it_back(tmp_path):
+    # Windows text mode writes each \n as \r\n: a \r\n kept in the task
+    # became \r\r\n there, read back as two line ends, and A's task text no
+    # longer matched its fingerprint (seen on the windows-latest CI job).
+    view = _view("run-a", range(50), 50)
+    _export(
+        tmp_path / "r",
+        view,
+        _frame(50),
+        size=10,
+        template="Line one\r\nline two {marker}\rend",
+        fmt="csv",
+    )
+
+    raw = (tmp_path / "r" / FOR_LABELLERS / TASK_FILE).read_bytes()
+
+    assert b"\r" not in raw
 
 
 # 8. Mutants that survived
