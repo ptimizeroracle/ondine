@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from dataclasses import field as _field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ondine.ruler.source import Carry
 
 #: The claim kinds. A certificate states accuracy; an audit agreement with a
 #: reference model, never accuracy; a check only agreement on rows the caller
@@ -194,6 +197,9 @@ class Certificate:
             attached by ``Pipeline.audit`` (pass the certificate back as
             ``previous`` to reuse them); None otherwise.
         sheet: The review sheet's id, when people's labels were the reference.
+        carry: When some of those labels were carried from an earlier review of
+            a re-run of the same inputs: which review, how many rows, and how
+            it was established that the run was not tuned on them.
     """
 
     claim: str
@@ -209,6 +215,7 @@ class Certificate:
     method: str = METHOD
     reference: Any = None
     sheet: str | None = None
+    carry: Carry | None = None
 
     def __getitem__(self, field: str) -> FieldCertificate:
         for item in self.fields:
@@ -219,12 +226,15 @@ class Certificate:
     def to_dict(self) -> dict[str, Any]:
         """Plain data, for storing or comparing certificates.
 
-        What only people's labels have (``sheet``, ``labellers``) is left out
-        when a certificate has none, so other certificates' data is as before.
+        What only people's labels have (``sheet``, ``labellers``, ``carry``) is
+        left out when a certificate has none, so other certificates' data is as
+        before.
         """
         data = asdict(self)
         if self.sheet is None:
             del data["sheet"]
+        if self.carry is None:
+            del data["carry"]
         for entry, item in zip(data["fields"], self.fields, strict=True):
             if item.labellers is None:
                 del entry["labellers"]
@@ -239,6 +249,8 @@ class Certificate:
         """
         title = {CERTIFICATE: "Certificate", AUDIT: "Audit"}.get(self.claim, "Check")
         lines = [f"{title}: {self.claim_text}", f"  Basis:  {self.basis}"]
+        if self.carry is not None:
+            lines += _render_carry(self.carry)
         if self.claim == AUDIT:
             lines.append(f"  Warning: {AUDIT_WARNING}")
             if self.reference is not None:
@@ -246,7 +258,7 @@ class Certificate:
                     f"  Reference: {self.reference.model}, cost ${self.reference.cost:.4f}"
                 )
         for item in self.fields:
-            lines += _render_field(item, self.claim, values, wrong)
+            lines += _render_field(item, self.claim, values, wrong, self.carry)
         if self.row_accuracy is not None:
             label = (
                 "Rows where every field agrees"
@@ -266,8 +278,50 @@ class Certificate:
         return "\n".join(lines)
 
 
+def _render_carry(carry: Carry) -> list[str]:
+    """What was carried, what was checked about it, and what the range does not cover."""
+    sampled = carry.carried + carry.new
+    review = carry.from_sheet
+    lines = [
+        f"  Carried: {carry.carried} of {sampled} sampled rows keep labels from "
+        f"review {review} (run {carry.from_run[:8]}…), {carry.new} labelled new; "
+        f"certificate {carry.ordinal} carrying these labels"
+    ]
+    prefix = f"  Changes since review {review}: "
+    if carry.changed == 0:
+        lines.append(prefix + "none")
+    elif carry.p_value is None:
+        lines.append(
+            prefix + f"{carry.changed} rows, {carry.inside} inside its sample; "
+            "not testable (its sample is every row it delivered)"
+        )
+    else:
+        lines.append(
+            prefix + f"{carry.changed} rows, {carry.inside} inside its sample "
+            f"({carry.expected:.1f} expected by chance, p={carry.p_value:.2f})"
+        )
+    follow = (
+        f"; changes not concentrated on its sampled rows (p={carry.p_value:.2f})"
+        if carry.p_value is not None
+        else ""
+    )
+    prompt = "changed" if carry.prompt_changed else "unchanged"
+    if carry.declaration == "declared":
+        lines.append(
+            "  Declared: you stated the run settings were not chosen by reading "
+            f"those labels (prompt {prompt} since review {review}){follow}"
+        )
+    else:
+        lines.append(f"  Checked: prompt {prompt} since review {review}{follow}")
+    lines.append(
+        f"  Range not adjusted for {carry.ordinal} certificates carrying these "
+        "labels; if you keep the best of several runs, its range is optimistic"
+    )
+    return lines
+
+
 def _render_field(
-    item: FieldCertificate, claim: str, values: int, wrong: int
+    item: FieldCertificate, claim: str, values: int, wrong: int, carry: Carry | None
 ) -> list[str]:
     est = item.estimate
     causes = ""
@@ -285,7 +339,7 @@ def _render_field(
         f"{est.unresolved} unresolved{causes}; {item.rule}",
     ]
     if item.labellers is not None:
-        lines += _render_agreement(item.labellers)
+        lines += _render_agreement(item.labellers, carry)
     if item.not_delivered:
         parts = ", ".join(
             f"{count} {cause}" for cause, count in item.not_delivered.items()
@@ -320,12 +374,23 @@ def _render_field(
     return lines
 
 
-def _render_agreement(agreement: LabellerAgreement) -> list[str]:
+def _render_agreement(
+    agreement: LabellerAgreement, carry: Carry | None = None
+) -> list[str]:
     """The labeller line, and a warning line when the labels look noisy."""
     if agreement.labellers < 2:
         return ["    Labellers: 1; agreement not measured (one labeller)"]
     twice, both = agreement.doubled, agreement.both_answered
-    text = f"    Labellers: 2 (one sheet each); {twice} rows labelled twice"
+    who = "2 (one sheet each)"
+    if carry is not None:
+        # Two people labelled somewhere; say where, not "one sheet each".
+        who = (
+            f"{carry.earlier_labellers} on the {carry.carried} carried rows "
+            f"(review {carry.from_sheet})"
+        )
+        if carry.new:
+            who += f", {carry.new_labellers} on the {carry.new} new rows"
+    text = f"    Labellers: {who}; {twice} rows labelled twice"
     noisy = False
     if both == 0:
         text += ", no row answered by both"

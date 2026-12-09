@@ -80,6 +80,8 @@ from ondine.orchestration import (
     create_progress_tracker,
 )
 from ondine.orchestration.progress_tracker import NoOpProgressTracker
+from ondine.ruler.carry import load_snapshot
+from ondine.ruler.carry import prepare as prepare_carry
 from ondine.ruler.certificate import AUDIT, Certificate
 from ondine.ruler.delivered import CertificationError, DeliveredValues
 from ondine.ruler.reference import (
@@ -796,6 +798,10 @@ class Pipeline:
         format: str = "xlsx",
         task: str | None = None,
         fields: Sequence[OutputField] | None = None,
+        carry: str | Path | None = None,
+        size: int | None = None,
+        precision: float | None = None,
+        tuned_on_labels: bool | None = None,
     ) -> ReviewExport:
         """Write the sheets people label to certify ``result``, blind.
 
@@ -823,23 +829,72 @@ class Pipeline:
                 system prompt.
             fields: Declarations to read the outputs by, for a run with no
                 contract. Pass the same ones to :meth:`read_review`.
+            carry: A review folder of an earlier run on the same inputs. Its
+                labels are reused for the rows of this run's sample they
+                cover; the sheets hold only the new rows (none, and no sheet,
+                if every row is covered). Refused if a labelled row's inputs,
+                the row count, the contract or the fields differ, or if that
+                review was itself carried. Counts this run among those that
+                looked at that review's labels; the certificate says which
+                look it is.
+            size: With ``carry`` only (not with ``sample``): rows to draw. By
+                default as many as the carried review's sample, so the range
+                is as narrow as that review's; if that review was a census of
+                fewer than 200 rows, at least 200.
+            precision: With ``carry`` only: instead of ``size``, as for
+                :meth:`draw_sample`.
+            tuned_on_labels: With ``carry`` only: whether this run's settings
+                were chosen by reading the carried labels. Ondine cannot see
+                that; it sees whether the prompt changed. Pass ``False`` when
+                the prompt changed and you did not tune on the labels;
+                ``True`` is refused, because labels the run was tuned on
+                cannot certify it. A run whose changes since the carried
+                review concentrate on that review's sampled rows is refused
+                whatever you pass: fixing the rows a review marked wrong counts
+                as tuning.
 
         Raises:
             CertificationError: The arguments cannot make a sheet, the folder
-                is not empty, the sample is another run's, or nothing can be
-                certified.
+                is not empty, the sample is another run's, nothing can be
+                certified, or the earlier review cannot be carried.
             ImportError: ``format="xlsx"`` without openpyxl.
         """
         if isinstance(result, DeliveredValues):
             raise CertificationError(
                 "a saved view holds no input columns; export the result of execute()"
             )
+        carrying = None
+        if carry is None:
+            if size is not None or precision is not None or tuned_on_labels is not None:
+                raise CertificationError(
+                    "size, precision and tuned_on_labels go only with carry; "
+                    "for a review of its own, draw the sample with draw_sample"
+                )
+        elif sample is not None:
+            raise CertificationError(
+                "a review that carries labels draws its own sample, so that it "
+                "stays a random sample of this run; give size or precision, not "
+                "a sample"
+            )
         contract, names, _ = self._ruler_fields(result, fields)
         delivered = DeliveredValues.read(result, names)
-        if sample is None:
+        if carry is not None:
+            carrying = prepare_carry(
+                carry,
+                delivered,
+                names,
+                contract,
+                result.to_pandas()[list(self.specifications.dataset.input_columns)],
+                prompt_fingerprint=self._prompt_fingerprint(),
+                size=size,
+                precision=precision,
+                tuned_on_labels=tuned_on_labels,
+            )
+            sample = carrying.sample
+        elif sample is None:
             sample = self.draw_sample(result, fields=fields)
         prompt = self.specifications.prompt
-        return export_review_files(
+        review = export_review_files(
             folder,
             delivered,
             sample,
@@ -853,7 +908,16 @@ class Pipeline:
             template=prompt.template,
             prompt_fingerprint=self._prompt_fingerprint(),
             declared=bool(fields),
+            carried=carrying.snapshot if carrying else None,
         )
+        if carrying is not None:
+            # Counted only once the review exists; if counting fails, so does the review.
+            try:
+                carrying.commit()
+            except BaseException:
+                review.discard()
+                raise
+        return review
 
     def read_review(
         self,
@@ -891,7 +955,13 @@ class Pipeline:
         saved.view.require_fields(names)
         current = DeliveredValues.read(result, names) if result is not None else None
         return read_labels(
-            saved, contract, names, folder, sheets=sheets, current=current
+            saved,
+            contract,
+            names,
+            folder,
+            sheets=sheets,
+            current=current,
+            carried=load_snapshot(folder, saved.manifest),
         )
 
     def audit(

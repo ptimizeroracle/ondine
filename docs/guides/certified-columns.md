@@ -14,6 +14,7 @@ Certification is opt-in. It never changes the delivered frame or the run report.
 | `pipeline.draw_sample(result)`, then `pipeline.certify(result, gold=labels, sample=sample)` | You label only the rows Ondine draws | The accuracy with an exact 95% range |
 | `pipeline.certify(result, gold={row: label, ...})` | You labelled rows you picked yourself | A **check**: agreement on those rows only |
 | `pipeline.export_review(result, "review/")`, then `pipeline.read_review("review/")` and `pipeline.certify(labels.run, gold=labels)` | You have no labels, and people who can label a sample | The accuracy against **blind human labels**, with an exact 95% range |
+| `pipeline.export_review(result_b, "review-b/", carry="review-a/")`, then `read_review` and `certify` as above | You re-ran the same inputs (an escalation, a stronger model) and already have a labelled review of the first run | The accuracy of the re-run against blind human labels, labelling only the rows the first review did not cover |
 | `pipeline.audit(result, model="openai/gpt-6-luna", max_cost=0.50)` | You have no labels, and a stronger model to compare with | An **audit**: agreement with that model, with an exact 95% range. Never accuracy |
 
 ## Labels for every row
@@ -165,9 +166,67 @@ The certificate prints how far the two agreed, per field:
 
 Kappa is Cohen's kappa, for labels and booleans, on the rows where each person gave one answer. If agreement is under 80%, or kappa is under 0.60, the certificate warns that the labels are noisy and accuracy against them is loose. With fewer than 20 rows answered by both, the line says "few rows". With one labeller, it says agreement is not measured.
 
+### Re-certify a re-run with the same labels
+
+You labelled run A. Then you re-ran the same inputs, with an escalation or a stronger model, and have run B. Do not label B from nothing. Carry A's labels over:
+
+```python
+review = pipeline.export_review(result_b, "review-b/", carry="review-a/")
+labels = pipeline.read_review("review-b/")
+cert = pipeline.certify(labels.run, gold=labels)
+```
+
+`carry` is the folder of A's review. Everything else works as in the flow above, including `labellers=`, `double=`, `format=` and `fields=`. A's folder is needed only at export. `read_review` reads `review-b/` alone, because `review-b/keep_private/carried.json` keeps A's answers for the rows B reuses. Never send `keep_private/`.
+
+- **Reused:** the rows in B's sample that A's people also labelled keep A's labels.
+- **Labelled new:** every other row in B's sample. The sheets in `review-b/for_labellers/` hold only these rows. If A's labels cover them all, `review.render()` says "nothing to label", and there is no sheet.
+- **Same words for the new rows:** they get A's task text, so a new label means what a carried one does. Pass no `task=`, or A's text. Another text is refused. If A's text cannot be read from A's folder, pass `task=` with the text A was labelled by.
+- **Size:** by default as many rows as A's sample, so B's range is as narrow as A's. If A was a census of fewer than 200 rows, B gets 200. Pass `size=` or `precision=` to change it. `sample=` is refused: B draws its own.
+
+B's sample is still one simple random sample of B's delivered rows. Ondine coordinates the draw with A's sample, so that each of B's rows is as likely to be drawn as in a plain draw. It never takes all of A's rows and fills up: that would over-represent them. B's range is the same exact range as before. It holds if B's values do not depend on which rows A drew. `benchmarks/ruler/results/carry-coverage.md` simulates this: 120 cells, 2,000 draws each. The lowest coverage was 95.40%, and no cell showed bias beyond Monte Carlo error. Both negative controls failed as they should: the naive "all of A's rows plus a top-up" and a run tuned on A's wrong rows.
+
+The certificate says what was carried and what was checked:
+
+```
+  Carried: 120 of 200 sampled rows keep labels from review a1b2c3 (run 9f8e7d6c…), 80 labelled new; certificate 2 carrying these labels
+  Changes since review a1b2c3: 31 rows, 15 inside its sample (18.6 expected by chance, p=0.88)
+  Checked: prompt unchanged since review a1b2c3; changes not concentrated on its sampled rows (p=0.88)
+  Range not adjusted for 2 certificates carrying these labels; if you keep the best of several runs, its range is optimistic
+```
+
+The numbers above only show the format.
+
+#### When Ondine refuses
+
+Each refusal happens at `export_review`, before anything is written to `review-b/`. The ledger in A's folder is updated only after the export succeeds.
+
+| Refusal | What to do |
+|---|---|
+| A labelled row has other inputs in B, or the input columns differ | Carry only between runs on the same inputs. Ondine compares the hash of every input A's people saw. |
+| B has another row count, other fields, or another output contract than A | Build B's pipeline with the same fields and contract as A. For another row count, label B afresh. |
+| A's review is not finished: "finish review … first" | Have the empty cells labelled. `?` counts as finished. A gap would stay a gap in every later certificate. |
+| A was itself carried from another review | Carry from the review that was labelled. Carrying again is not supported. |
+| The prompt differs from A's, and `tuned_on_labels` is not `False` | If you did not change it by reading A's labels, pass `tuned_on_labels=False`. The certificate then says "Declared". If you did, label afresh. |
+| `tuned_on_labels=True` | Labels the run was tuned on are in-sample. They cannot certify it. Use `export_review` without `carry`. |
+| B's changes concentrate on A's sampled rows (upper-tail p below 0.01) | Certify B with a fresh review. |
+
+`size=`, `precision=` and `tuned_on_labels=` go only with `carry`. A problem in A's own sheets, such as a label that breaks the contract's rules, is refused as in `read_review`.
+
+#### What this does not catch
+
+Carrying is sound only if B's values were not chosen by reading A's labels. Ondine cannot see that. It checks two signs, and both are weak.
+
+- **The prompt.** An unchanged prompt is recorded as "Checked", and that means only that the prompt is unchanged. Choosing any other setting by looking at A's wrong rows is tuning too: the model, an escalation, a lookup table. So is reading the rows a review marked wrong and fixing them by any means. `tuned_on_labels=False` is your word, and the certificate says it is declared.
+- **The concentration test.** B's changed rows are the rows whose delivered value differs from A's, or that B no longer delivers. If nobody looked at A's sample, the number of them inside it follows a known distribution. Ondine refuses when the chance of at least that many is below 0.01. It cannot run the test when A's sample is every row A delivered, or when nothing changed. The certificate says "not testable".
+
+The test has power only against heavy concentration. Five fixes of A's sampled rows, in a run with 10,000 rows and a sample of 200, give p = 3e-9 and are refused. The same five fixes hidden among 1,000 random changes give p = 0.15 and are not detected. A clean run is also refused by chance, at most 1% of the time. If that happens, label a fresh review.
+
+- **Several certificates on the same labels.** Each run that carries A's labels is another look at them, and the best of several is lucky. Ondine counts the looks: the certificate prints "certificate 2", "certificate 3", and says the range is not adjusted for them. If you keep the best run, its range is optimistic. A's own certificate is the first look. Exporting the same run again keeps its place.
+- **The ledger.** The count is `keep_private/carries.json` in A's folder. It catches a mistake, not forgery: anyone who can edit the folder can edit the file. It has no locking, so two exports at the same moment may share a number. If the file is damaged, `export_review` refuses and says so. Restore it, or carry from a fresh review.
+
 ### What is checked, and what is not
 
-- **Checked:** the range's coverage (exact; see `benchmarks/ruler/`). The sheet's rules are tested end to end: blindness, order, import problems, the two-labeller rule and both file formats.
+- **Checked:** the range's coverage (exact; see `benchmarks/ruler/`), and with carried labels (`benchmarks/ruler/results/carry-coverage.md`). The sheet's rules are tested end to end: blindness, order, import problems, the two-labeller rule and both file formats.
 - **Not yet checked:** how well people agree on a real task, how long labelling takes, and whether our adjudicated gold matches people. The human pilot (`benchmarks/ruler/PILOT.md`) measures these. It has not been run. Until `benchmarks/ruler/results/pilot.md` exists, treat agreement and labelling time as unknown.
 - **Never covered:** what the labels themselves get wrong. A labeller who is wrong makes the accuracy wrong too. The agreement line shows how noisy the labels are. It cannot show a mistake both people share.
 
@@ -219,6 +278,9 @@ print(audit.render())
 | No stream certification | Certify the result of `execute()`. A streaming chunk is refused. |
 | Two labellers at most | There is no adjudication round. A row the two split on is unresolved. |
 | No free-text labels | A sheet holds the certifiable fields only. |
+| Carry is one step | A review that carried labels cannot be carried again. Carry from the review that was labelled. |
+| Carry works between blind reviews | You cannot carry your own `gold=` labels or an audit's answers. |
+| No adjustment for several certificates | Each run that carries the same labels is another look at them. The range is not widened for that. |
 | No free text | Free-text fields are listed as not certified. |
 
 ## Related

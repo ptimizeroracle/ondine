@@ -48,6 +48,15 @@ _DELIMITERS = (",", ";", "\t")
 _TRIGGERS = "=+-@\t\r"
 
 
+def unify_newlines(text: str) -> str:
+    """``text`` with every ``\\r\\n`` and lone ``\\r`` turned into ``\\n``.
+
+    A file written in text mode on Windows turns each ``\\n`` into ``\\r\\n``,
+    so a ``\\r\\n`` kept in the text would come back as two line ends.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 @dataclass(frozen=True)
 class Table:
     """A sheet as text: the header, then each row padded to the header's width."""
@@ -120,6 +129,29 @@ def read_table(path: Path) -> Table:
     if _kind(path) == "csv":
         return _table(_read_csv(path))
     return _table(_read_xlsx(path))
+
+
+def read_task(path: Path) -> str | None:
+    """The text of an XLSX file's Task worksheet, or None if it has none.
+
+    The inverse of the ``task`` :func:`write_table` puts there: one line per
+    row, in the first column.
+
+    Raises:
+        ImportError: Without openpyxl (it names ``ondine[excel]``).
+    """
+    openpyxl = _openpyxl()
+    book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        if TASK_SHEET not in book.sheetnames:
+            return None
+        rows = [
+            cell_text(row[0] if row else None)
+            for row in book[TASK_SHEET].iter_rows(values_only=True)
+        ]
+    finally:
+        book.close()
+    return "\n".join(rows)
 
 
 def _kind(path: Path) -> str:
@@ -251,7 +283,7 @@ def _write_xlsx(
     if task:
         notes = book.create_sheet(TASK_SHEET)
         notes.column_dimensions["A"].width = 110
-        for r, line in enumerate(task.split("\n"), start=1):
+        for r, line in enumerate(unify_newlines(task).split("\n"), start=1):
             _put(notes, r, 1, line).alignment = wrapped
     if choices:
         values = book.create_sheet(VALUES_SHEET)
