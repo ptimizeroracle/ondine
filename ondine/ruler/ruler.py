@@ -276,6 +276,7 @@ def certify(
         if len(fields) > 1
         else None,
         sheet=reference.sheet,
+        carry=reference.carry,
     )
 
 

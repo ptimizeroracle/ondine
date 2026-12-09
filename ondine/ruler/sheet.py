@@ -50,14 +50,19 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from ondine.harness.contract import OutputContract
+    from ondine.ruler.carry import CarrySnapshot
 
-#: A manifest of another version is refused.
+#: A manifest of another version is refused. A review that carries labels from
+#: an earlier one is written as v2; every other review is still written as v1,
+#: byte for byte as it always was. Both are read.
 FORMAT_VERSION = "review-v1"
+CARRY_VERSION = "review-v2"
 
 FOR_LABELLERS = "for_labellers"
 KEEP_PRIVATE = "keep_private"
 MANIFEST_FILE = "manifest.json"
 RUN_FILE = "run.json"
+CARRIED_FILE = "carried.json"
 TASK_FILE = "task.txt"
 
 ITEM = "item"
@@ -207,6 +212,8 @@ def deal(rows: Sequence[int], labellers: int, double: float, seed: int) -> Deal:
     the same sheets. Two labellers each get every doubled row; the others go
     alternately to A and B in input order. One labeller gets every row.
     """
+    if not rows:
+        return Deal((), ())
     rng = np.random.default_rng(seed)
     n = len(rows)
     # round() first: 0.2 * 15 is 3.0000000000000004, and 4 rows is not a fifth of 15.
@@ -233,6 +240,16 @@ def input_hash(text: str) -> str:
         unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n")
     )
     return hashlib.sha256(unified.strip().encode()).hexdigest()[:16]
+
+
+def task_fingerprint(body: str) -> str:
+    """A short hash of the task text the labellers got.
+
+    Newlines are unified first: a spreadsheet or a text file may turn
+    ``\\r\\n`` into ``\\n``, and the text is still the same.
+    """
+    unified = body.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(unified.encode()).hexdigest()[:16]
 
 
 def sheet_text(value: Any) -> str:
@@ -290,10 +307,11 @@ class Manifest:
     sheets: Mapping[str, SheetPlan]
     numpy: str
     ondine: str
+    carry: Mapping[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "version": FORMAT_VERSION,
+        data: dict[str, Any] = {
+            "version": FORMAT_VERSION if self.carry is None else CARRY_VERSION,
             "sheet_id": self.sheet_id,
             "run_id": self.run_id,
             "fingerprint": self.fingerprint,
@@ -323,15 +341,24 @@ class Manifest:
             "numpy": self.numpy,
             "ondine": self.ondine,
         }
+        if self.carry is not None:
+            data["carry"] = dict(self.carry)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Manifest:
-        if data.get("version") != FORMAT_VERSION:
+        if data.get("version") not in (FORMAT_VERSION, CARRY_VERSION):
             raise ReviewSheetError.refuse(
                 f"{MANIFEST_FILE} is version {data.get('version')!r}; "
-                f"this Ondine reads {FORMAT_VERSION!r}"
+                f"this Ondine reads {FORMAT_VERSION!r} and {CARRY_VERSION!r}"
             )
         try:
+            carry = data.get("carry")
+            if (data["version"] == CARRY_VERSION) != (carry is not None):
+                raise ValueError(
+                    f"a {data['version']!r} manifest "
+                    f"{'has no' if carry is None else 'must not have a'} carry entry"
+                )
             return cls(
                 sheet_id=str(data["sheet_id"]),
                 run_id=str(data["run_id"]),
@@ -366,6 +393,9 @@ class Manifest:
                 },
                 numpy=str(data["numpy"]),
                 ondine=str(data["ondine"]),
+                carry=None
+                if carry is None
+                else {str(key): str(value) for key, value in carry.items()},
             )
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise ReviewSheetError.refuse(
@@ -391,6 +421,9 @@ class ReviewExport:
         sheets: Labeller letter -> the sheet file to send them.
         task_file: The task text to send with each CSV sheet (CSV only).
         private: Files that must never be sent.
+        carried: Sampled rows that keep an earlier review's labels and are on
+            no sheet; 0 for a review of its own.
+        carried_from: That earlier review's sheet id.
     """
 
     folder: Path
@@ -401,16 +434,41 @@ class ReviewExport:
     sheets: Mapping[str, Path]
     task_file: Path | None
     private: tuple[Path, ...]
+    carried: int = 0
+    carried_from: str | None = None
+
+    def discard(self) -> None:
+        """Remove what this export wrote, and the folder if nothing else is in it."""
+        for name in (FOR_LABELLERS, KEEP_PRIVATE):
+            shutil.rmtree(self.folder / name, ignore_errors=True)
+        if self.folder.is_dir() and not any(self.folder.iterdir()):
+            self.folder.rmdir()
 
     def render(self) -> str:
         """Who gets which file, and what must never be sent."""
+        if self.carried_from is not None and not self.sheets:
+            return "\n".join(
+                [
+                    f"Review sheet {self.sheet_id}: nothing to label: all {self.rows} "
+                    f"sampled rows keep labels from review {self.carried_from}.",
+                    f"  Never send {self.folder / KEEP_PRIVATE}: run.json holds the "
+                    "run's answers, and manifest.json maps each item to its row.",
+                    f"  Read the review with pipeline.read_review({str(self.folder)!r}).",
+                ]
+            )
         twice = f", {self.doubled} labelled twice" if self.doubled else ""
         lines = [
             f"Review sheet {self.sheet_id}: {self.rows} rows, "
             f"{len(self.sheets)} labeller{'s' if len(self.sheets) > 1 else ''}"
             f"{twice}, {self.format}",
-            "  Send each labeller their own file, and nothing else:",
         ]
+        if self.carried_from is not None:
+            lines.append(
+                f"  {self.carried} of {self.rows} sampled rows keep labels from "
+                f"review {self.carried_from}; these sheets hold the other "
+                f"{self.rows - self.carried}."
+            )
+        lines.append("  Send each labeller their own file, and nothing else:")
         lines += [f"    {letter}: {path}" for letter, path in self.sheets.items()]
         if self.task_file is not None:
             lines.append(f"    and the task text with each sheet: {self.task_file}")
@@ -439,16 +497,23 @@ def export(
     template: str,
     prompt_fingerprint: str,
     declared: bool,
+    carried: CarrySnapshot | None = None,
 ) -> ReviewExport:
     """Write the review folder for ``sample``: sheets to send, files to keep.
 
     Everything is checked before anything is written, and what was written is
     removed if writing fails, so a failed export leaves the folder as it was.
 
+    With ``carried``, the sample's carried rows are on no sheet: their labels
+    are in ``keep_private/carried.json``, and the sheets hold the other rows,
+    under the task text of the review the labels are from. If every row is
+    carried there is no sheet at all.
+
     Raises:
         CertificationError: The arguments cannot make a sheet, the folder is
-            not empty, the sample is not this run's, or a delivered value
-            cannot be saved.
+            not empty, the sample is not this run's, a carried sample comes
+            without its snapshot (or the reverse), the task text is not the
+            carried review's, or a delivered value cannot be saved.
         ImportError: ``fmt`` is "xlsx" and openpyxl is not installed.
     """
     if labellers not in (1, 2):
@@ -479,17 +544,30 @@ def export(
             "the sample holds no input columns (it was restored from a review); "
             "draw one with draw_sample"
         )
+    if (sample.carried_from is None) != (carried is None) or (
+        carried is not None and sample.carried_from != carried.from_run
+    ):
+        raise CertificationError(
+            "a sample that carries labels is exported with the snapshot of the "
+            "review they are from, and only with it (the sample carries labels "
+            f"from {sample.carried_from or 'no review'})"
+        )
     view = json.dumps(delivered.to_dict(), allow_nan=False)
     if fmt == "xlsx":
         require_xlsx()
 
+    # Carried rows are not given to anybody: the labellers get the rest.
+    kept = set(sample.carried)
+    rows = tuple(row for row in sample.rows if row not in kept)
     seed = sheet_seed(sample.seed, labellers, double)
-    sheet_id = sheet_id_of(seed, sample.rows)
-    dealt = deal(sample.rows, labellers, double, seed)
+    sheet_id = sheet_id_of(seed, rows)
+    dealt = deal(rows, labellers, double, seed)
     columns = list(sample.inputs.columns)
     where = {row: position for position, row in enumerate(sample.rows)}
     texts = {c: [sheet_text(v) for v in sample.inputs[c].tolist()] for c in columns}
     body = _task_text(task, system_prompt, template, contract, names)
+    if carried is not None:
+        body = carried.label_standard(body, given=bool(task))
 
     header = (
         ITEM,
@@ -520,8 +598,8 @@ def export(
         contract_fingerprint=contract.fingerprint,
         declared=declared,
         prompt_fingerprint=prompt_fingerprint,
-        task_fingerprint=hashlib.sha256(body.encode()).hexdigest()[:16],
-        task_source="task" if task else "prompt",
+        task_fingerprint=task_fingerprint(body),
+        task_source=carried.task_source if carried else "task" if task else "prompt",
         sample=sample.to_dict(),
         sheet_seed=seed,
         double=double,
@@ -533,13 +611,16 @@ def export(
         sheets=plans,
         numpy=np.__version__,
         ondine=__version__,
+        carry=carried.manifest_block() if carried else None,
     )
     choices = _choices(contract, names)
     public, private = root / FOR_LABELLERS, root / KEEP_PRIVATE
     created = not root.exists()
     try:
-        public.mkdir(parents=True)
         private.mkdir(parents=True)
+        # Nothing to label (every row carried) means nothing to send.
+        if tables:
+            public.mkdir(parents=True)
         for letter, table in tables.items():
             write_table(
                 public / plans[letter].file,
@@ -549,13 +630,17 @@ def export(
                 text_columns=[LABEL_PREFIX + n for n in names],
             )
         task_file = None
-        if fmt == "csv":
+        if fmt == "csv" and tables:
             task_file = public / TASK_FILE
             task_file.write_text(body + "\n", encoding="utf-8")
         (private / MANIFEST_FILE).write_text(
             json.dumps(manifest.to_dict(), indent=1) + "\n", encoding="utf-8"
         )
         (private / RUN_FILE).write_text(view, encoding="utf-8")
+        if carried is not None:
+            (private / CARRIED_FILE).write_text(
+                json.dumps(carried.to_dict(), indent=1) + "\n", encoding="utf-8"
+            )
     except BaseException:
         shutil.rmtree(root if created else public, ignore_errors=True)
         if not created:
@@ -569,7 +654,13 @@ def export(
         doubled=len(dealt.doubled),
         sheets={letter: public / plan.file for letter, plan in plans.items()},
         task_file=task_file,
-        private=(private / MANIFEST_FILE, private / RUN_FILE),
+        private=(
+            private / MANIFEST_FILE,
+            private / RUN_FILE,
+            *((private / CARRIED_FILE,) if carried is not None else ()),
+        ),
+        carried=len(kept),
+        carried_from=carried.from_sheet if carried else None,
     )
 
 
@@ -697,6 +788,12 @@ class ReviewLabels:
             f"Review sheet {self.sheet_id}: {len(self.sample.rows)} sampled rows, "
             f"{self.labellers} labeller{'s' if self.labellers > 1 else ''}{twice}"
         ]
+        carry = self.reference.carry
+        if carry is not None:
+            lines.append(
+                f"  {carry.carried} rows keep labels from review {carry.from_sheet}; "
+                f"{carry.new} are labelled on these sheets"
+            )
         for sheet in self.progress:
             lines.append(f"  Sheet {sheet.sheet}: {sheet.rows} rows")
             lines += [
@@ -761,6 +858,7 @@ def read_labels(
     *,
     sheets: Mapping[str, str | Path] | None = None,
     current: DeliveredValues | None = None,
+    carried: CarrySnapshot | None = None,
 ) -> ReviewLabels:
     """Read and check the returned sheets; list every problem at once.
 
@@ -773,13 +871,30 @@ def read_labels(
             exported one.
         current: This session's delivered values, to check they are the
             exported run's.
+        carried: For a review that carries labels from an earlier one: the
+            snapshot saved with it (``carried.json``), whose labels stand for
+            the rows that are on no sheet.
 
     Raises:
         ReviewSheetError: The review is refused outright (another run, values,
-            contract or sample; a sheet of another sample), or one or more
-            sheets have problems.
+            contract or sample; a sheet of another sample; a snapshot that is
+            not the one it was exported with), or one or more sheets have
+            problems.
     """
     manifest = saved.manifest
+    if manifest.carry is None and carried is not None:
+        raise ReviewSheetError.refuse(
+            f"review {manifest.sheet_id} carries no labels from an earlier "
+            "review, but a snapshot of one was given"
+        )
+    if manifest.carry is not None and (
+        carried is None or carried.manifest_block() != dict(manifest.carry)
+    ):
+        raise ReviewSheetError.refuse(
+            f"review {manifest.sheet_id} carries labels from review "
+            f"{manifest.carry['from_sheet']}; read it with {CARRIED_FILE} from "
+            f"its {KEEP_PRIVATE} folder, the one it was exported with"
+        )
     if contract.fingerprint != manifest.contract_fingerprint:
         raise ReviewSheetError.refuse(
             "the sheets were exported under another output contract "
@@ -803,13 +918,18 @@ def read_labels(
                 "the delivered values changed since the sheets were exported"
             )
     try:
-        sample = Sample.restore(manifest.sample, saved.view, names)
+        earlier = (
+            carried.restore_earlier(names) if carried is not None else (None, None)
+        )
+        sample = Sample.restore(manifest.sample, saved.view, names, *earlier)
     except CertificationError as error:
         raise ReviewSheetError.refuse(
             f"{error}; the sheets were exported with numpy {manifest.numpy}, "
             f"this is numpy {np.__version__}"
         ) from error
     _check_deal(manifest, sample)
+    if carried is not None:
+        _check_carried(carried, sample, names)
 
     read = {
         letter: _read_sheet(
@@ -840,7 +960,7 @@ def read_labels(
             ]
     if problems:
         raise ReviewSheetError(problems)
-    return _assemble(manifest, read, names, saved.view, sample)
+    return _assemble(manifest, read, names, saved.view, sample, carried)
 
 
 def _check_deal(manifest: Manifest, sample: Sample) -> None:
@@ -848,15 +968,18 @@ def _check_deal(manifest: Manifest, sample: Sample) -> None:
 
     The dealing is derived, so it is recomputed from the redrawn sample: the
     sheet seed and id, the doubled rows, and who got which rows in which
-    order. An edited manifest (rows moved, items renamed) differs.
+    order. An edited manifest (rows moved, items renamed) differs. The rows
+    dealt are the sample's less the carried ones, which are on no sheet.
     """
+    kept = set(sample.carried)
+    rows = tuple(row for row in sample.rows if row not in kept)
     seed = sheet_seed(sample.seed, manifest.labellers, manifest.double)
-    dealt = deal(sample.rows, manifest.labellers, manifest.double, seed)
-    letters = LETTERS[: manifest.labellers]
+    dealt = deal(rows, manifest.labellers, manifest.double, seed)
+    letters = LETTERS[: manifest.labellers] if rows else ""
     plans = manifest.sheets
     consistent = (
         seed == manifest.sheet_seed
-        and sheet_id_of(seed, sample.rows) == manifest.sheet_id
+        and sheet_id_of(seed, rows) == manifest.sheet_id
         and dealt.doubled == manifest.doubled
         and tuple(plans) == tuple(letters)
         and all(
@@ -872,6 +995,20 @@ def _check_deal(manifest: Manifest, sample: Sample) -> None:
             f"another numpy: exported with numpy {manifest.numpy}, this is "
             f"numpy {np.__version__}); the sheets cannot be matched to rows"
         )
+
+
+def _check_carried(
+    carried: CarrySnapshot, sample: Sample, names: Sequence[str]
+) -> None:
+    """Refuse a snapshot whose labels are not exactly for the sample's carried rows."""
+    wanted = set(sample.carried)
+    for name in names:
+        held = set(carried.answers.get(name, {})) | set(carried.causes.get(name, {}))
+        if held != wanted:
+            raise ReviewSheetError.refuse(
+                f"{CARRIED_FILE} does not hold a label (or a reason for none) "
+                f"for exactly the carried rows of {name!r}"
+            )
 
 
 @dataclass
@@ -1047,8 +1184,14 @@ def _assemble(
     names: Sequence[str],
     view: DeliveredValues,
     sample: Sample,
+    carried: CarrySnapshot | None = None,
 ) -> ReviewLabels:
-    """The checked cells as the Ruler's reference, and each sheet's progress."""
+    """The checked cells as the Ruler's reference, and each sheet's progress.
+
+    The rows of a carried review that are on no sheet take the earlier
+    review's answers; its second labeller's answers and doubled rows count
+    with this review's.
+    """
     owners: dict[int, list[str]] = {}
     for letter, plan in manifest.sheets.items():
         for item in plan.items:
@@ -1066,6 +1209,14 @@ def _assemble(
             if not any(cell.state == "answer" for cell in cells):
                 unsure = any(cell.state == "unsure" for cell in cells)
                 causes[name][row] = CANNOT_TELL if unsure else NOT_LABELLED
+    doubled, count = set(manifest.doubled), manifest.labellers
+    if carried is not None:
+        for name in names:
+            answers[name].update(carried.answers.get(name, {}))
+            second[name].update(carried.second.get(name, {}))
+            causes[name].update(carried.causes.get(name, {}))
+        doubled |= set(carried.doubled)
+        count = max(count, carried.from_labellers)
     by_sheet = {
         letter: {
             name: {row: cells[name].state for row, cells in read[letter].cells.items()}
@@ -1085,7 +1236,14 @@ def _assemble(
         answers,
         causes,
         sheet=manifest.sheet_id,
-        labellers=Labellers(manifest.labellers, frozenset(manifest.doubled), second),
+        labellers=Labellers(count, frozenset(doubled), second),
+        carry=carried.record(
+            len(sample.carried),
+            len(sample.rows) - len(sample.carried),
+            manifest.labellers,
+        )
+        if carried is not None
+        else None,
     )
     return ReviewLabels(
         sheet_id=manifest.sheet_id,

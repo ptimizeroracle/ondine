@@ -63,6 +63,48 @@ class Labellers:
 
 
 @dataclass(frozen=True)
+class Carry:
+    """Where some of a review's labels came from: an earlier review of a re-run.
+
+    Attributes:
+        from_sheet: The earlier review's sheet id.
+        from_run: The earlier review's run.
+        carried: Sampled rows that keep that review's labels.
+        new: Sampled rows labelled on this review's own sheets.
+        ordinal: How many certificates were made on the earlier sample,
+            this one included (the earlier review's own is the first).
+        earlier_runs: The runs that looked at those labels before this one.
+        declaration: "checked" when the prompt is unchanged, "declared" when
+            the caller stated the run's settings were not chosen by reading
+            the labels.
+        prompt_changed: Whether the prompt differs from the earlier run's.
+        changed: Rows of the earlier run's population whose value changed.
+        inside: Of those, rows in the earlier sample.
+        expected: ``inside`` expected by chance if the changes did not follow
+            that sample; None when that cannot be tested (the earlier sample
+            is every delivered row, or nothing changed).
+        p_value: The chance of at least ``inside``; None as ``expected``.
+        earlier_labellers: How many people labelled the earlier review.
+        new_labellers: How many labelled the rows that are new.
+    """
+
+    from_sheet: str
+    from_run: str
+    carried: int
+    new: int
+    ordinal: int
+    earlier_runs: tuple[str, ...]
+    declaration: str
+    prompt_changed: bool
+    changed: int
+    inside: int
+    expected: float | None
+    p_value: float | None
+    earlier_labellers: int
+    new_labellers: int
+
+
+@dataclass(frozen=True)
 class Reference:
     """What delivered values are compared with, per field and row.
 
@@ -79,6 +121,8 @@ class Reference:
         sheet: The review sheet's id, for ``kind="people"``.
         labellers: Who labelled and the second answer set, for
             ``kind="people"``.
+        carry: For ``kind="people"``: the earlier review whose labels are
+            reused for some rows; None when every label is from this review.
     """
 
     kind: ReferenceKind
@@ -87,6 +131,7 @@ class Reference:
     model: str | None = None
     sheet: str | None = None
     labellers: Labellers | None = None
+    carry: Carry | None = None
 
 
 @dataclass(frozen=True)
